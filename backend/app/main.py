@@ -5,7 +5,7 @@ import datetime
 import hashlib
 import html
 import smtplib
-import requests
+import requestsS
 import bcrypt
 import jwt
 from email.message import EmailMessage
@@ -98,6 +98,11 @@ class Usuario(Base):
     premium = Column(Boolean, default=False)
     token_reset = Column(String(64))
     paypal_capture_id = Column(String(64))
+    # ⭐ LÓGICA: lockout — trava a conta por TEMPO após X senhas erradas.
+    # Fica no BANCO (não em memória) de propósito: no Kubernetes o backend roda
+    # em várias réplicas (pods), e o contador precisa ser compartilhado entre elas.
+    tentativas_falhas = Column(Integer, default=0)
+    bloqueado_ate = Column(DateTime, nullable=True)
 
 
 class Transacao(Base):
@@ -122,9 +127,30 @@ def registrar_transacao(db, username, tipo, capture_id, status):
     db.add(t)
 
 
+def garantir_colunas_lockout():
+    # 🔁 PADRÃO: create_all() só cria TABELAS que faltam, não COLUNAS novas em
+    # tabela que já existe. Garantimos as 2 colunas do lockout aqui (idempotente).
+    # try/except por coluna: no Kubernetes várias réplicas sobem juntas e podem
+    # tentar o ALTER ao mesmo tempo — ignorar "coluna já existe" evita crash.
+    from sqlalchemy import text, inspect
+    cols = [c["name"] for c in inspect(engine).get_columns("usuarios")]
+    for nome, ddl in [
+        ("tentativas_falhas", "ADD COLUMN tentativas_falhas INT NOT NULL DEFAULT 0"),
+        ("bloqueado_ate",     "ADD COLUMN bloqueado_ate DATETIME NULL"),
+    ]:
+        if nome in cols:
+            continue
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE usuarios {ddl}"))
+        except Exception as e:
+            print(f"lockout: coluna {nome} provavelmente ja existe ({e})", flush=True)
+
+
 for tentativa in range(10):
     try:
         Base.metadata.create_all(engine)
+        garantir_colunas_lockout()   # ⭐ adiciona as colunas do lockout se faltarem
         break
     except Exception as e:
         print(f"MySQL ainda nao respondeu ({e}); tentando de novo...")
@@ -139,6 +165,11 @@ class UsuarioIn(BaseModel):
     senha: str
     email: str = ""
     captcha: str = ""
+
+
+# ⭐ LÓGICA: regras do lockout (como no Proway: 5 erros — mas aqui destrava por TEMPO)
+MAX_TENTATIVAS = 5       # trava na 5ª senha errada
+BLOQUEIO_MINUTOS = 15    # quanto tempo a conta fica travada
 
 
 def criar_hash(senha: str) -> str:
@@ -400,8 +431,32 @@ def login(dados: UsuarioIn):
         u = db.query(Usuario).filter(
             or_(Usuario.username == ident, Usuario.email == ident)
         ).first()
+
+        # UTC "ingênuo" (sem fuso) pra bater com o DATETIME do MySQL e poder comparar
+        agora = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+        # ⭐ LÓGICA 1: conta travada? barra ANTES de olhar a senha (igual ao Devise :lockable).
+        # Mesmo com a senha certa, fica bloqueada até o tempo passar.
+        if u and u.bloqueado_ate and u.bloqueado_ate > agora:
+            faltam = int((u.bloqueado_ate - agora).total_seconds() // 60) + 1
+            raise HTTPException(status_code=423, detail=f"Conta bloqueada por tentativas de acesso. Tente de novo em ~{faltam} min.")
+
+        # ⭐ LÓGICA 2: senha errada → conta a tentativa; na 5ª, trava por tempo.
         if not u or not conferir_senha(dados.senha, u.senha_hash):
+            if u:
+                u.tentativas_falhas = (u.tentativas_falhas or 0) + 1
+                if u.tentativas_falhas >= MAX_TENTATIVAS:
+                    u.bloqueado_ate = agora + datetime.timedelta(minutes=BLOQUEIO_MINUTOS)
+                    u.tentativas_falhas = 0   # zera: agora a trava é por tempo
+                db.commit()
             raise HTTPException(status_code=401, detail="Usuario ou senha invalidos")
+
+        # ⭐ LÓGICA 3: acertou → zera contador e qualquer trava, e segue o fluxo normal.
+        if u.tentativas_falhas or u.bloqueado_ate:
+            u.tentativas_falhas = 0
+            u.bloqueado_ate = None
+            db.commit()
+
         if not u.confirmado:
             raise HTTPException(status_code=403, detail="Confirme seu e-mail antes de entrar. Verifique sua caixa de entrada.")
         return {"token": criar_token(u.username), "username": u.username, "premium": bool(u.premium)}

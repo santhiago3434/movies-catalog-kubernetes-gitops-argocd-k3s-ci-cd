@@ -79,6 +79,7 @@ export class App {
   authAberto = signal(false);
   authModo = signal<'login' | 'registro' | 'esqueci' | 'resetar' | 'reenviar'>('login');
   resetToken = signal('');
+  enviando = signal(false); // 🔁 trava de envio em andamento metodo reset password 
   authUsername = '';
   authEmail = '';
   authSenha = '';
@@ -539,10 +540,13 @@ export class App {
       this.authErro.set('Senha fraca: use 8+ caracteres, uma maiúscula, um número e um caractere especial');
       return;
     }
-    if (this.authSenha !== this.authSenha2) {
+    
+     if (this.authSenha !== this.authSenha2) {
       this.authErro.set('As senhas não conferem');
       return;
     }
+    if (this.enviando()) return;        // ⭐ LÓGICA: já tem envio rolando → ignora o 2º clique
+    this.enviando.set(true);
     fetch('/api/resetar-senha', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -559,7 +563,8 @@ export class App {
         this.abrirAuth('login');
         this.authMensagem.set('✅ ' + dados.mensagem);
       })
-      .catch(err => this.authErro.set(err.message));
+      .catch(err => this.authErro.set(err.message))
+      .finally(() => this.enviando.set(false));   // 🔁 libera a trava no fim
   }
 
   autenticar() {
