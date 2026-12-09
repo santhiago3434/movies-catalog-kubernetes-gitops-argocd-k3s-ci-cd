@@ -5,7 +5,7 @@ import datetime
 import hashlib
 import html
 import smtplib
-import requestsS
+import requests
 import bcrypt
 import jwt
 from email.message import EmailMessage
